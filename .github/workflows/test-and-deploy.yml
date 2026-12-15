@@ -51,7 +51,7 @@ jobs:
           poetry add --lock "${{ matrix.pandas-version }}" "numpy>=2.0,<2.4"
 
       - name: Install dependencies
-        run: poetry install --with dev
+        run: poetry install --with dev --all-extras
 
       - name: Show dependency versions
         run: |

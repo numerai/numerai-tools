@@ -29,3 +29,20 @@ pip install numerai-tools
   provided recent submissions, and `neutral_churn_penalty` calculates the
   positive-payout retention multiplier described by the Signals v3 churn
   penalty.
+
+- The `data.py` module provides purely functional helpers (incorporating and
+  adapting code from [openSignals](https://github.com/councilofelders/opensignals),
+  Apache-2.0) to build an additive Yahoo Finance (`yfinance`) dataset keyed on
+  `numerai_ticker` and `date`. Install the optional data dependencies with:
+
+  ```
+  pip install "numerai-tools[data]"
+  ```
+
+  ```python
+  import pandas as pd
+  from numerai_tools.data import build_additive_yfinance_dataset
+
+  live = pd.read_parquet("v6.0/live.parquet", columns=["numerai_ticker", "date"])
+  enriched, feature_names = build_additive_yfinance_dataset(live, db_dir="data/yfinance")
+  ```
