@@ -241,6 +241,41 @@ class TestNormalizeAndDownload(unittest.TestCase):
         yahoo_by_numerai = dict(zip(df["numerai_ticker"], df["yahoo_ticker"]))
         assert yahoo_by_numerai == {"247540 KR": "247540.KQ", "5347 TW": "5347.TW"}
 
+    def test_download_yfinance_ohlcv_fallback_when_old_symbol_only_returns_stale_overlap(
+        self,
+    ) -> None:
+        # 5347.TWO stopped trading on 2026-12-04 and moved to 5347.TW; Yahoo still serves old bars for .TWO
+        ticker_map = pd.DataFrame(
+            {"numerai_ticker": ["5347 TW"], "yahoo_ticker": ["5347.TWO"]}
+        )
+        requested: list[list[str]] = []
+
+        def fake_download(tickers, start, end, **kwargs):
+            requested.append(list(tickers))
+            cols = pd.MultiIndex.from_product(
+                [tickers, ["Open", "High", "Low", "Close", "Adj Close", "Volume"]],
+                names=["Ticker", "Price"],
+            )
+            if tickers == ["5347.TWO"]:
+                dates = pd.to_datetime(["2026-12-03", "2026-12-04"])
+                return pd.DataFrame(50.0, index=dates, columns=cols)
+            dates = pd.to_datetime(["2026-12-03", "2026-12-04", "2026-12-07"])
+            return pd.DataFrame(55.0, index=dates, columns=cols)
+
+        fake_yf = MagicMock()
+        fake_yf.download.side_effect = fake_download
+        with patch.dict("sys.modules", {"yfinance": fake_yf}):
+            df = download_yfinance_ohlcv(
+                ticker_map,
+                start="2026-12-03",
+                end="2026-12-07",
+                min_new_dates={"5347 TW": pd.Timestamp("2026-12-04")},
+            )
+
+        assert requested == [["5347.TWO"], ["5347.TW"]]
+        assert set(df["yahoo_ticker"]) == {"5347.TW"}
+        assert df["date"].max() == pd.Timestamp("2026-12-07")
+
     def test_download_yfinance_ohlcv_missing_dependency_message(self) -> None:
         ticker_map = build_yahoo_ticker_map(["AAPL US"])
         real_import = builtins.__import__
@@ -608,6 +643,57 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             aapl_ret = ret_df[ret_df["numerai_ticker"] == "AAPL US"][ret_cols[0]].dropna()
             assert np.allclose(aapl_ret, 0.0)
             assert detect_adjustment_drift_tickers(df1, df2) == ["AAPL US"]
+
+
+    def test_backfill_drops_pre_range_old_basis_rows_when_history_shorter(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_dir = pathlib.Path(tmp) / "yf"
+            split_happened = False
+
+            def short_backfill_downloader(
+                tmap: pd.DataFrame, start: str, end: pd.Timestamp
+            ) -> pd.DataFrame:
+                # After split/transfer, Yahoo only returns data starting 2026-12-03 (not 2026-12-01)
+                eff_start = "2026-12-03" if split_happened else start
+                dates = pd.bdate_range(eff_start, end)
+                factor = 0.5 if split_happened else 1.0
+                rows = [
+                    {
+                        "date": d,
+                        "numerai_ticker": "AAPL US",
+                        "yahoo_ticker": "AAPL",
+                        "open": np.float32(100.0 * factor),
+                        "high": np.float32(100.0 * factor),
+                        "low": np.float32(100.0 * factor),
+                        "close": np.float32(100.0 * factor),
+                        "adj_close": np.float32(100.0 * factor),
+                        "volume": 1000.0,
+                    }
+                    for d in dates
+                ]
+                return pd.DataFrame(rows)
+
+            update_yfinance_dataset(
+                db_dir,
+                ["AAPL US"],
+                default_start="2026-12-01",
+                as_of_date="2026-12-04",
+                today="2026-12-15",
+                downloader=short_backfill_downloader,
+            )
+            split_happened = True
+            df2 = update_yfinance_dataset(
+                db_dir,
+                ["AAPL US"],
+                default_start="2026-12-01",
+                as_of_date="2026-12-08",
+                today="2026-12-15",
+                downloader=short_backfill_downloader,
+            )
+            # Pre-2026-12-03 old-basis rows (100.0) were dropped; all remaining rows share 50.0 basis
+            assert df2["date"].min() == pd.Timestamp("2026-12-03")
+            assert (df2["adj_close"] == 50.0).all()
+            pd.testing.assert_frame_equal(df2, load_parquet_dataset(db_dir))
 
 
 class TestFeatures(unittest.TestCase):

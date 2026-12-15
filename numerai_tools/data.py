@@ -402,6 +402,7 @@ def download_yfinance_ohlcv(
     threads: bool = True,
     pause_seconds: float = 0.0,
     fallback_suffixes: Optional[Mapping[str, Sequence[str]]] = YAHOO_FALLBACK_SUFFIXES,
+    min_new_dates: Optional[Mapping[str, pd.Timestamp]] = None,
 ) -> pd.DataFrame:
     """Download daily OHLCV bars from Yahoo Finance using ``yfinance``.
 
@@ -441,7 +442,20 @@ def download_yfinance_ohlcv(
         .reset_index(drop=True)
     )
 
-    frames: List[pd.DataFrame] = []
+    def _satisfied_tickers(df: pd.DataFrame) -> set[str]:
+        if df.empty:
+            return set()
+        if not min_new_dates:
+            return set(df["numerai_ticker"].astype(str).unique())
+        max_by_ticker = df.groupby("numerai_ticker")["date"].max()
+        satisfied: set[str] = set()
+        for ticker, max_dt in max_by_ticker.items():
+            t_str = str(ticker)
+            threshold = min_new_dates.get(t_str)
+            if threshold is None or max_dt > threshold:
+                satisfied.add(t_str)
+        return satisfied
+
     primary = _download_batches(
         yf,
         clean_map,
@@ -451,15 +465,17 @@ def download_yfinance_ohlcv(
         threads=threads,
         pause_seconds=pause_seconds,
     )
+    by_ticker_frames: Dict[str, pd.DataFrame] = {}
     if not primary.empty:
-        frames.append(primary)
+        for ticker, grp in primary.groupby("numerai_ticker", sort=False):
+            by_ticker_frames[str(ticker)] = grp.copy()
 
-    downloaded_tickers = set(primary["numerai_ticker"].unique()) if not primary.empty else set()
+    satisfied_tickers = _satisfied_tickers(primary)
     tried_by_ticker: Dict[str, set[str]] = {
         str(nt): {str(yt)}
         for nt, yt in zip(clean_map["numerai_ticker"], clean_map["yahoo_ticker"])
     }
-    remaining = sorted(set(clean_map["numerai_ticker"].astype(str)) - downloaded_tickers)
+    remaining = sorted(set(clean_map["numerai_ticker"].astype(str)) - satisfied_tickers)
 
     if remaining and fallback_suffixes:
         while remaining:
@@ -489,24 +505,33 @@ def download_yfinance_ohlcv(
                 pause_seconds=pause_seconds,
             )
             if not fb_df.empty:
-                frames.append(fb_df)
-                downloaded_tickers.update(fb_df["numerai_ticker"].unique())
+                fb_satisfied = _satisfied_tickers(fb_df)
+                for ticker, grp in fb_df.groupby("numerai_ticker", sort=False):
+                    t_str = str(ticker)
+                    # Replace stale primary bars when fallback advances past stored date_max
+                    # (or fills in when primary returned no bars at all).
+                    if t_str in fb_satisfied or t_str not in by_ticker_frames:
+                        by_ticker_frames[t_str] = grp.copy()
+                satisfied_tickers.update(fb_satisfied)
             remaining = sorted(
-                set(clean_map["numerai_ticker"].astype(str)) - downloaded_tickers
+                set(clean_map["numerai_ticker"].astype(str)) - satisfied_tickers
             )
 
-    if remaining:
+    missing_completely = sorted(
+        set(clean_map["numerai_ticker"].astype(str)) - set(by_ticker_frames)
+    )
+    if missing_completely:
         logger.warning(
             "No Yahoo Finance bars returned for %d tickers (sample: %s)",
-            len(remaining),
-            remaining[:5],
+            len(missing_completely),
+            missing_completely[:5],
         )
 
-    if not frames:
+    if not by_ticker_frames:
         return empty_ohlcv_dataframe()
 
     return (
-        pd.concat(frames, ignore_index=True)
+        pd.concat(list(by_ticker_frames.values()), ignore_index=True)
         .drop_duplicates(subset=["numerai_ticker", "date"], keep="last")
         .sort_values(["numerai_ticker", "date"])
         .reset_index(drop=True)
@@ -807,7 +832,18 @@ def update_yfinance_dataset(
 
     logger.info("Downloading missing Yahoo Finance data for %d tickers", len(missing))
 
-    def _run_download(group_map: pd.DataFrame, start_str: str) -> pd.DataFrame:
+    stored_date_max: Dict[str, pd.Timestamp] = {}
+    if not existing.empty:
+        for ticker, max_dt in existing.groupby("numerai_ticker")["date"].max().items():
+            if max_dt < as_of_ts:
+                stored_date_max[str(ticker)] = pd.Timestamp(max_dt)
+
+    def _run_download(
+        group_map: pd.DataFrame,
+        start_str: str,
+        *,
+        use_min_new_dates: bool = True,
+    ) -> pd.DataFrame:
         if downloader is None:
             return download_yfinance_ohlcv(
                 group_map,
@@ -816,6 +852,7 @@ def update_yfinance_dataset(
                 batch_size=batch_size,
                 threads=threads,
                 pause_seconds=pause_seconds,
+                min_new_dates=stored_date_max if use_min_new_dates else None,
             )
         return downloader(group_map, start=start_str, end=as_of_ts)
 
@@ -846,7 +883,7 @@ def update_yfinance_dataset(
         before_date=today_ts,
         exclude_latest_existing_bar=True,
     )
-    backfilled_any = False
+    backfilled_tickers: set[str] = set()
     if drifted:
         logger.info(
             "Detected adj_close basis change for %d tickers; backfilling full history",
@@ -866,21 +903,23 @@ def update_yfinance_dataset(
         backfill_chunks: List[pd.DataFrame] = []
         for start_str, group in drifted_map.groupby("start", sort=True):
             group_map = group[["numerai_ticker", "yahoo_ticker"]].reset_index(drop=True)
-            chunk = _run_download(group_map, str(start_str))
+            chunk = _run_download(group_map, str(start_str), use_min_new_dates=False)
             if not chunk.empty:
                 backfill_chunks.append(chunk)
 
-        backfilled_tickers: set[str] = set()
         if backfill_chunks:
             backfill_df = pd.concat(backfill_chunks, ignore_index=True)
             backfilled_tickers = set(backfill_df["numerai_ticker"].astype(str).unique())
+            # Replace all incremental rows for backfilled tickers with their clean backfill.
+            non_backfilled_new = new_data[
+                ~new_data["numerai_ticker"].isin(backfilled_tickers)
+            ]
             new_data = (
-                pd.concat([new_data, backfill_df], ignore_index=True)
+                pd.concat([non_backfilled_new, backfill_df], ignore_index=True)
                 .drop_duplicates(subset=["numerai_ticker", "date"], keep="last")
                 .sort_values(["numerai_ticker", "date"])
                 .reset_index(drop=True)
             )
-            backfilled_any = len(backfilled_tickers) > 0
 
         failed_backfill = sorted(set(drifted) - backfilled_tickers)
         if failed_backfill:
@@ -894,14 +933,22 @@ def update_yfinance_dataset(
                 ~new_data["numerai_ticker"].isin(failed_backfill)
             ].reset_index(drop=True)
 
+    backfilled_any = len(backfilled_tickers) > 0
     if new_data.empty:
         return existing
 
     if existing.empty:
         combined = new_data
     else:
+        # Drop all prior stored rows for backfilled tickers so no old-basis rows
+        # survive if Yahoo returns a shorter history after a transfer/split.
+        existing_kept = (
+            existing[~existing["numerai_ticker"].isin(backfilled_tickers)]
+            if backfilled_any
+            else existing
+        )
         combined = (
-            pd.concat([existing, new_data], ignore_index=True)
+            pd.concat([existing_kept, new_data], ignore_index=True)
             .drop_duplicates(subset=["numerai_ticker", "date"], keep="last")
             .sort_values(["numerai_ticker", "date"])
             .reset_index(drop=True)
