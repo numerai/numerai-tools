@@ -16,7 +16,6 @@ from __future__ import annotations
 import datetime as dt
 import logging
 import pathlib
-import shutil
 import time
 from typing import Callable, Dict, Iterable, List, Mapping, Optional, Sequence, Tuple, Union
 
@@ -27,6 +26,8 @@ logger = logging.getLogger(__name__)
 
 DateLike = Union[str, dt.date, dt.datetime, pd.Timestamp]
 PathLike = Union[str, pathlib.Path]
+
+CHUNK_PREFIX = "yfinance_"
 
 OHLCV_COLUMNS: Tuple[str, ...] = (
     "date",
@@ -86,18 +87,27 @@ YAHOO_EXCHANGE_SUFFIXES: Dict[str, str] = {
     "ZA": ".JO",
 }
 
+# Secondary Yahoo Finance exchange suffixes tried when the primary suffix
+# returns no bars (e.g. KOSDAQ in Korea and TPEx in Taiwan).
+YAHOO_FALLBACK_SUFFIXES: Dict[str, Tuple[str, ...]] = {
+    "KR": (".KQ",),
+    "TW": (".TWO",),
+}
+
 
 def _to_timestamp(value: DateLike) -> pd.Timestamp:
     ts = pd.Timestamp(value)
     if ts.tzinfo is not None:
-        ts = ts.tz_convert(None)
+        # Preserve the exchange-local wall-clock date instead of shifting to UTC.
+        ts = ts.tz_localize(None)
     return ts.normalize()
 
 
 def _to_naive_date_ns(series: pd.Series) -> pd.Series:
     ts = pd.to_datetime(series)
     if isinstance(ts.dtype, pd.DatetimeTZDtype):
-        ts = ts.dt.tz_convert(None)
+        # Preserve exchange-local wall-clock calendar dates (e.g. Asia/Tokyo).
+        ts = ts.dt.tz_localize(None)
     return ts.dt.normalize().astype("datetime64[ns]")
 
 
@@ -158,11 +168,20 @@ def build_yahoo_ticker_map(
     downloaded Yahoo symbols map unambiguously back to ``numerai_ticker``.
     """
     unique_tickers = sorted({t for t in numerai_tickers if isinstance(t, str) and t.strip()})
-    rows = [
-        (ticker, yahoo)
-        for ticker in unique_tickers
-        if (yahoo := numerai_ticker_to_yahoo(ticker, exchange_suffixes)) is not None
-    ]
+    rows = []
+    unmapped = []
+    for ticker in unique_tickers:
+        yahoo = numerai_ticker_to_yahoo(ticker, exchange_suffixes)
+        if yahoo is None:
+            unmapped.append(ticker)
+        else:
+            rows.append((ticker, yahoo))
+    if unmapped:
+        logger.warning(
+            "Skipped %d unmapped numerai_ticker values (sample: %s)",
+            len(unmapped),
+            unmapped[:5],
+        )
     if not rows:
         return pd.DataFrame(
             {
@@ -299,59 +318,55 @@ def normalize_yfinance_download(
     )
 
 
-def download_yfinance_ohlcv(
-    ticker_map: pd.DataFrame,
-    start: DateLike,
-    end: Optional[DateLike] = None,
-    *,
-    batch_size: int = 100,
-    threads: bool = True,
-    pause_seconds: float = 0.0,
+def _build_fallback_ticker_map(
+    missing_numerai_tickers: Sequence[str],
+    fallback_suffixes: Mapping[str, Sequence[str]],
+    attempt_index: int,
 ) -> pd.DataFrame:
-    """Download daily OHLCV bars from Yahoo Finance using ``yfinance``.
-
-    Arguments:
-        ticker_map: DataFrame with ``numerai_ticker`` and ``yahoo_ticker`` columns.
-        start: Inclusive start date.
-        end: Inclusive end date (defaults to today). Internally incremented by
-            one day for ``yfinance.download``, whose ``end`` bound is exclusive.
-        batch_size: Number of Yahoo symbols requested per ``yfinance.download`` call.
-        threads: Passed to ``yfinance.download``.
-        pause_seconds: Optional sleep duration between batches.
-    """
-    if ticker_map.empty:
-        return empty_ohlcv_dataframe()
-    assert batch_size > 0, "batch_size must be positive"
-
-    try:
-        import yfinance as yf  # type: ignore[import-untyped]
-    except ImportError as exc:
-        raise ImportError(
-            "yfinance is required to download Yahoo Finance data. "
-            "Install optional data dependencies with `pip install 'numerai-tools[data]'`."
-        ) from exc
-
-    start_ts = _to_timestamp(start)
-    end_ts = _to_timestamp(dt.date.today() if end is None else end)
-    if start_ts > end_ts:
-        return empty_ohlcv_dataframe()
-
-    yf_start = start_ts.strftime("%Y-%m-%d")
-    yf_end = (end_ts + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
-
-    clean_map = (
-        ticker_map[["numerai_ticker", "yahoo_ticker"]]
-        .dropna()
+    rows = []
+    for ticker in sorted(missing_numerai_tickers):
+        parts = ticker.strip().split()
+        if len(parts) != 2:
+            continue
+        symbol, country = parts[0], parts[1].upper()
+        suffixes = fallback_suffixes.get(country)
+        if suffixes is None or attempt_index >= len(suffixes):
+            continue
+        rows.append((ticker, f"{symbol}{suffixes[attempt_index]}"))
+    if not rows:
+        return pd.DataFrame(
+            {
+                "numerai_ticker": pd.Series([], dtype="object"),
+                "yahoo_ticker": pd.Series([], dtype="object"),
+            }
+        )
+    return (
+        pd.DataFrame(rows, columns=["numerai_ticker", "yahoo_ticker"])
         .drop_duplicates(subset=["yahoo_ticker"], keep="first")
         .reset_index(drop=True)
     )
+
+
+def _download_batches(
+    yf_module: object,
+    clean_map: pd.DataFrame,
+    start_ts: pd.Timestamp,
+    end_ts: pd.Timestamp,
+    *,
+    batch_size: int,
+    threads: bool,
+    pause_seconds: float,
+) -> pd.DataFrame:
+    yf_start = start_ts.strftime("%Y-%m-%d")
+    yf_end = (end_ts + pd.Timedelta(days=1)).strftime("%Y-%m-%d")
+    download_fn = getattr(yf_module, "download")
 
     batches: List[pd.DataFrame] = []
     num_rows = len(clean_map)
     for offset in range(0, num_rows, batch_size):
         batch_map = clean_map.iloc[offset : offset + batch_size]
         symbols = batch_map["yahoo_ticker"].astype(str).tolist()
-        raw = yf.download(
+        raw = download_fn(
             tickers=symbols,
             start=yf_start,
             end=yf_end,
@@ -374,9 +389,109 @@ def download_yfinance_ohlcv(
 
     if not batches:
         return empty_ohlcv_dataframe()
+    return pd.concat(batches, ignore_index=True)
+
+
+def download_yfinance_ohlcv(
+    ticker_map: pd.DataFrame,
+    start: DateLike,
+    end: Optional[DateLike] = None,
+    *,
+    batch_size: int = 100,
+    threads: bool = True,
+    pause_seconds: float = 0.0,
+    fallback_suffixes: Optional[Mapping[str, Sequence[str]]] = YAHOO_FALLBACK_SUFFIXES,
+) -> pd.DataFrame:
+    """Download daily OHLCV bars from Yahoo Finance using ``yfinance``.
+
+    Arguments:
+        ticker_map: DataFrame with ``numerai_ticker`` and ``yahoo_ticker`` columns.
+        start: Inclusive start date.
+        end: Inclusive end date (defaults to today). Internally incremented by
+            one day for ``yfinance.download``, whose ``end`` bound is exclusive.
+        batch_size: Number of Yahoo symbols requested per ``yfinance.download`` call.
+        threads: Passed to ``yfinance.download``.
+        pause_seconds: Optional sleep duration between batches.
+        fallback_suffixes: Secondary country suffixes to retry for tickers that
+            return no bars on their primary symbol (e.g. ``KR`` -> ``.KQ``,
+            ``TW`` -> ``.TWO``). Pass ``None`` or ``{}`` to disable retries.
+    """
+    if ticker_map.empty:
+        return empty_ohlcv_dataframe()
+    assert batch_size > 0, "batch_size must be positive"
+
+    try:
+        import yfinance as yf  # type: ignore[import-untyped]
+    except ImportError as exc:
+        raise ImportError(
+            "yfinance is required to download Yahoo Finance data. "
+            "Install optional data dependencies with `pip install 'numerai-tools[data]'`."
+        ) from exc
+
+    start_ts = _to_timestamp(start)
+    end_ts = _to_timestamp(dt.date.today() if end is None else end)
+    if start_ts > end_ts:
+        return empty_ohlcv_dataframe()
+
+    clean_map = (
+        ticker_map[["numerai_ticker", "yahoo_ticker"]]
+        .dropna()
+        .drop_duplicates(subset=["yahoo_ticker"], keep="first")
+        .reset_index(drop=True)
+    )
+
+    frames: List[pd.DataFrame] = []
+    primary = _download_batches(
+        yf,
+        clean_map,
+        start_ts,
+        end_ts,
+        batch_size=batch_size,
+        threads=threads,
+        pause_seconds=pause_seconds,
+    )
+    if not primary.empty:
+        frames.append(primary)
+
+    downloaded_tickers = set(primary["numerai_ticker"].unique()) if not primary.empty else set()
+    remaining = sorted(set(clean_map["numerai_ticker"].astype(str)) - downloaded_tickers)
+
+    if remaining and fallback_suffixes:
+        max_attempts = max((len(v) for v in fallback_suffixes.values()), default=0)
+        for attempt in range(max_attempts):
+            if not remaining:
+                break
+            fb_map = _build_fallback_ticker_map(remaining, fallback_suffixes, attempt)
+            if fb_map.empty:
+                continue
+            fb_df = _download_batches(
+                yf,
+                fb_map,
+                start_ts,
+                end_ts,
+                batch_size=batch_size,
+                threads=threads,
+                pause_seconds=pause_seconds,
+            )
+            if not fb_df.empty:
+                frames.append(fb_df)
+                downloaded_tickers.update(fb_df["numerai_ticker"].unique())
+                remaining = sorted(
+                    set(clean_map["numerai_ticker"].astype(str)) - downloaded_tickers
+                )
+
+    if remaining:
+        logger.warning(
+            "No Yahoo Finance bars returned for %d tickers (sample: %s)",
+            len(remaining),
+            remaining[:5],
+        )
+
+    if not frames:
+        return empty_ohlcv_dataframe()
 
     return (
-        pd.concat(batches, ignore_index=True)
+        pd.concat(frames, ignore_index=True)
         .drop_duplicates(subset=["numerai_ticker", "date"], keep="last")
         .sort_values(["numerai_ticker", "date"])
         .reset_index(drop=True)
@@ -384,7 +499,12 @@ def download_yfinance_ohlcv(
 
 
 def load_parquet_dataset(db_dir: PathLike) -> pd.DataFrame:
-    """Load and deduplicate an additive OHLCV Parquet dataset from disk."""
+    """Load and deduplicate an additive OHLCV Parquet dataset from disk.
+
+    When ``db_dir`` is a directory, reads only chunk files written by this module
+    (``yfinance_*.parquet``) so unrelated Parquet files in the same folder are
+    ignored. Passing a single ``.parquet`` file path reads that file directly.
+    """
     path = pathlib.Path(db_dir)
     if not path.exists():
         return empty_ohlcv_dataframe()
@@ -392,7 +512,7 @@ def load_parquet_dataset(db_dir: PathLike) -> pd.DataFrame:
     if path.is_file():
         parquet_files = [path]
     else:
-        parquet_files = sorted(path.rglob("*.parquet"))
+        parquet_files = sorted(path.glob(f"{CHUNK_PREFIX}*.parquet"))
 
     if not parquet_files:
         return empty_ohlcv_dataframe()
@@ -417,10 +537,19 @@ def get_missing_ticker_ranges(
     default_start: DateLike = "2002-12-01",
     as_of_date: Optional[DateLike] = None,
     max_stale_days: Optional[int] = 365,
+    *,
+    today: Optional[DateLike] = None,
 ) -> pd.DataFrame:
     """Determine which tickers are missing or outdated in the local OHLCV store.
 
     Adapted from ``opensignals.data.provider.Provider.get_ticker_missing``.
+
+    Outdated tickers start at their stored ``date_max`` (one-day overlap) rather
+    than ``date_max + 1`` so partial intraday bars from a prior run are
+    overwritten and corporate-action ``adj_close`` shifts can be detected on the
+    overlap bar. When ``as_of_date >= today``, tickers already at ``date_max ==
+    as_of_date`` are also refreshed so an intraday bar gets replaced once the
+    session closes.
 
     Arguments:
         existing_data: Existing OHLCV DataFrame containing ``numerai_ticker`` and ``date``.
@@ -428,8 +557,11 @@ def get_missing_ticker_ranges(
         default_start: Start date for tickers not yet present in ``existing_data``.
         as_of_date: Target latest date to bring tickers up to (defaults to today).
         max_stale_days: Skip re-querying tickers whose latest stored bar is older than
-            this many days before ``as_of_date`` (avoids repeatedly polling delisted
-            tickers). Pass ``None`` to refresh all outdated tickers regardless of age.
+            this many days before the store's own newest bar (avoids repeatedly
+            polling delisted tickers without freezing historical stores updated
+            for live runs). Pass ``None`` to refresh all outdated tickers.
+        today: Optional override for today's date (used to detect in-progress
+            same-day bars).
 
     Returns:
         DataFrame with columns ``['numerai_ticker', 'yahoo_ticker', 'start']``.
@@ -444,7 +576,8 @@ def get_missing_ticker_ranges(
         )
 
     default_start_str = _to_timestamp(default_start).strftime("%Y-%m-%d")
-    as_of_ts = _to_timestamp(dt.date.today() if as_of_date is None else as_of_date)
+    today_ts = _to_timestamp(dt.date.today() if today is None else today)
+    as_of_ts = today_ts if as_of_date is None else _to_timestamp(as_of_date)
 
     target = ticker_map[["numerai_ticker", "yahoo_ticker"]].drop_duplicates(
         subset=["numerai_ticker"], keep="first"
@@ -458,27 +591,81 @@ def get_missing_ticker_ranges(
         .groupby("numerai_ticker", as_index=False)
         .agg(date_max=("_date", "max"))
     )
+    # Preserve any previously resolved yahoo_ticker (e.g. .KQ / .TWO fallback)
+    if "yahoo_ticker" in existing_data.columns:
+        latest_yahoo = (
+            existing_data.assign(_date=_to_naive_date_ns(existing_data["date"]))
+            .sort_values(["numerai_ticker", "_date"])
+            .drop_duplicates(subset=["numerai_ticker"], keep="last")[
+                ["numerai_ticker", "yahoo_ticker"]
+            ]
+            .rename(columns={"yahoo_ticker": "_stored_yahoo_ticker"})
+        )
+        target = target.merge(latest_yahoo, on="numerai_ticker", how="left")
+        target["yahoo_ticker"] = target["_stored_yahoo_ticker"].fillna(
+            target["yahoo_ticker"]
+        )
+        target = target[["numerai_ticker", "yahoo_ticker"]]
+
     merged = target.merge(available, on="numerai_ticker", how="left")
 
     missing = merged.loc[
         merged["date_max"].isna(), ["numerai_ticker", "yahoo_ticker"]
     ].assign(start=default_start_str)
 
-    outdated_mask = merged["date_max"].notna() & (merged["date_max"] < as_of_ts)
+    # Re-fetch today's potentially in-progress bar; historical as_of_date < today stays finalized.
+    if as_of_ts >= today_ts:
+        outdated_mask = merged["date_max"].notna() & (merged["date_max"] <= as_of_ts)
+    else:
+        outdated_mask = merged["date_max"].notna() & (merged["date_max"] < as_of_ts)
+
     if max_stale_days is not None:
-        cutoff = as_of_ts - pd.Timedelta(days=max_stale_days)
+        store_max = available["date_max"].max()
+        cutoff = store_max - pd.Timedelta(days=max_stale_days)
         outdated_mask = outdated_mask & (merged["date_max"] > cutoff)
 
     outdated = merged.loc[
         outdated_mask, ["numerai_ticker", "yahoo_ticker", "date_max"]
     ].copy()
-    outdated["start"] = (outdated["date_max"] + pd.Timedelta(days=1)).dt.strftime(
-        "%Y-%m-%d"
-    )
+    # Start at date_max (1-day overlap) to overwrite partial bars and detect adj_close shifts.
+    outdated["start"] = outdated["date_max"].dt.strftime("%Y-%m-%d")
     outdated = outdated[["numerai_ticker", "yahoo_ticker", "start"]]
 
     result = pd.concat([missing, outdated], ignore_index=True)
     return result.sort_values(["start", "numerai_ticker"]).reset_index(drop=True)
+
+
+def detect_adjustment_drift_tickers(
+    existing_data: pd.DataFrame,
+    new_data: pd.DataFrame,
+    *,
+    rel_tol: float = 1e-4,
+) -> List[str]:
+    """Identify tickers whose overlapping ``adj_close`` shifted (split or dividend).
+
+    Comparing overlapping ``(numerai_ticker, date)`` rows between stored data
+    and an incremental download detects back-adjustment changes so those
+    tickers can be backfilled on a single consistent adjustment basis.
+    """
+    if existing_data.empty or new_data.empty:
+        return []
+    old_ov = existing_data[["numerai_ticker", "date", "adj_close"]].assign(
+        date=_to_naive_date_ns(existing_data["date"])
+    )
+    new_ov = new_data[["numerai_ticker", "date", "adj_close"]].assign(
+        date=_to_naive_date_ns(new_data["date"])
+    )
+    overlap = old_ov.merge(
+        new_ov, on=["numerai_ticker", "date"], suffixes=("_old", "_new")
+    )
+    if overlap.empty:
+        return []
+    old_vals = overlap["adj_close_old"].astype("float64")
+    new_vals = overlap["adj_close_new"].astype("float64")
+    denom = old_vals.abs().clip(lower=1e-12)
+    rel_diff = (new_vals - old_vals).abs() / denom
+    drifted = overlap.loc[rel_diff > rel_tol, "numerai_ticker"].unique().tolist()
+    return sorted(str(t) for t in drifted)
 
 
 def update_yfinance_dataset(
@@ -493,26 +680,36 @@ def update_yfinance_dataset(
     threads: bool = True,
     pause_seconds: float = 0.0,
     recreate: bool = False,
+    adj_close_rel_tol: float = 1e-4,
+    today: Optional[DateLike] = None,
     downloader: Optional[Callable[..., pd.DataFrame]] = None,
 ) -> pd.DataFrame:
     """Incrementally update a local Parquet OHLCV dataset from Yahoo Finance.
 
-    Only missing tickers and dates newer than each ticker's stored maximum date
-    are downloaded, and new rows are appended as a timestamped Parquet file in
-    ``db_dir``.
+    Only missing tickers and dates from each outdated ticker's stored maximum
+    date onward are downloaded, and new rows are appended as a
+    ``yfinance_<timestamp>.parquet`` file in ``db_dir``. If an overlapping bar's
+    ``adj_close`` changed beyond ``adj_close_rel_tol`` (indicating a stock split
+    or dividend back-adjustment), that ticker's full history from its stored
+    minimum date is automatically re-downloaded so all bars share one
+    adjustment basis.
 
     Arguments:
-        db_dir: Directory where Parquet chunks are stored.
+        db_dir: Directory where ``yfinance_*.parquet`` chunks are stored.
         numerai_tickers: Iterable of ``numerai_ticker`` strings (ignored if
             ``ticker_map`` is supplied).
         ticker_map: Explicit DataFrame with ``numerai_ticker`` and ``yahoo_ticker``.
         default_start: Initial start date for tickers not yet in ``db_dir``.
         as_of_date: Inclusive target date to update through (defaults to today).
-        max_stale_days: Maximum staleness window for refreshing existing tickers.
+        max_stale_days: Maximum staleness window relative to the store's latest bar.
         batch_size: Tickers per ``yfinance.download`` batch.
         threads: Passed to ``download_yfinance_ohlcv``.
         pause_seconds: Sleep between batches.
-        recreate: If ``True``, delete ``db_dir`` before downloading.
+        recreate: If ``True``, delete existing ``yfinance_*.parquet`` chunks in
+            ``db_dir`` before downloading (unrelated files are preserved).
+        adj_close_rel_tol: Relative tolerance on overlap ``adj_close`` before
+            triggering a full-history backfill for that ticker.
+        today: Optional override for today's date (used to detect same-day bars).
         downloader: Optional callable replacing ``download_yfinance_ohlcv`` (useful
             for testing or custom throttling).
 
@@ -529,40 +726,44 @@ def update_yfinance_dataset(
 
     db_path = pathlib.Path(db_dir)
     if recreate and db_path.exists():
-        logger.warning("Removing dataset %s to recreate it", db_path)
-        shutil.rmtree(db_path)
+        logger.warning("Removing %s*.parquet chunks in %s to recreate dataset", CHUNK_PREFIX, db_path)
+        for chunk_file in db_path.glob(f"{CHUNK_PREFIX}*.parquet"):
+            chunk_file.unlink()
     db_path.mkdir(parents=True, exist_ok=True)
 
     existing = load_parquet_dataset(db_path)
-    as_of_ts = _to_timestamp(dt.date.today() if as_of_date is None else as_of_date)
+    today_ts = _to_timestamp(dt.date.today() if today is None else today)
+    as_of_ts = today_ts if as_of_date is None else _to_timestamp(as_of_date)
     missing = get_missing_ticker_ranges(
         existing,
         resolved_map,
         default_start=default_start,
         as_of_date=as_of_ts,
         max_stale_days=max_stale_days,
+        today=today_ts,
     )
     if missing.empty:
         logger.info("Dataset at %s is already up to date", db_path)
         return existing
 
     logger.info("Downloading missing Yahoo Finance data for %d tickers", len(missing))
-    download_fn = download_yfinance_ohlcv if downloader is None else downloader
 
-    new_chunks: List[pd.DataFrame] = []
-    for start_str, group in missing.groupby("start", sort=True):
-        group_map = group[["numerai_ticker", "yahoo_ticker"]].reset_index(drop=True)
+    def _run_download(group_map: pd.DataFrame, start_str: str) -> pd.DataFrame:
         if downloader is None:
-            chunk = download_yfinance_ohlcv(
+            return download_yfinance_ohlcv(
                 group_map,
-                start=str(start_str),
+                start=start_str,
                 end=as_of_ts,
                 batch_size=batch_size,
                 threads=threads,
                 pause_seconds=pause_seconds,
             )
-        else:
-            chunk = download_fn(group_map, start=str(start_str), end=as_of_ts)
+        return downloader(group_map, start=start_str, end=as_of_ts)
+
+    new_chunks: List[pd.DataFrame] = []
+    for start_str, group in missing.groupby("start", sort=True):
+        group_map = group[["numerai_ticker", "yahoo_ticker"]].reset_index(drop=True)
+        chunk = _run_download(group_map, str(start_str))
         if not chunk.empty:
             new_chunks.append(chunk)
 
@@ -576,8 +777,43 @@ def update_yfinance_dataset(
         .sort_values(["numerai_ticker", "date"])
         .reset_index(drop=True)
     )
+
+    # Detect corporate-action back-adjustment drift and backfill affected tickers.
+    drifted = detect_adjustment_drift_tickers(
+        existing, new_data, rel_tol=adj_close_rel_tol
+    )
+    if drifted:
+        logger.info(
+            "Detected adj_close basis change for %d tickers; backfilling full history",
+            len(drifted),
+        )
+        min_dates = (
+            existing[existing["numerai_ticker"].isin(drifted)]
+            .groupby("numerai_ticker", as_index=False)
+            .agg(date_min=("date", "min"))
+        )
+        drifted_map = missing[missing["numerai_ticker"].isin(drifted)][
+            ["numerai_ticker", "yahoo_ticker"]
+        ].merge(min_dates, on="numerai_ticker", how="left")
+        drifted_map["start"] = drifted_map["date_min"].dt.strftime("%Y-%m-%d").fillna(
+            _to_timestamp(default_start).strftime("%Y-%m-%d")
+        )
+        backfill_chunks: List[pd.DataFrame] = []
+        for start_str, group in drifted_map.groupby("start", sort=True):
+            group_map = group[["numerai_ticker", "yahoo_ticker"]].reset_index(drop=True)
+            chunk = _run_download(group_map, str(start_str))
+            if not chunk.empty:
+                backfill_chunks.append(chunk)
+        if backfill_chunks:
+            new_data = (
+                pd.concat([new_data, *backfill_chunks], ignore_index=True)
+                .drop_duplicates(subset=["numerai_ticker", "date"], keep="last")
+                .sort_values(["numerai_ticker", "date"])
+                .reset_index(drop=True)
+            )
+
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
-    chunk_path = db_path / f"{timestamp}.parquet"
+    chunk_path = db_path / f"{CHUNK_PREFIX}{timestamp}.parquet"
     new_data.to_parquet(chunk_path, index=False)
     logger.info(
         "Stored %d rows (%d tickers) to %s",
@@ -878,16 +1114,17 @@ def align_features_to_dates(
     universe: pd.DataFrame,
     feature_cols: Optional[Sequence[str]] = None,
     *,
-    max_staleness_days: int = 1,
+    max_staleness_days: int = 4,
     ticker_col: str = "numerai_ticker",
     date_col: str = "date",
 ) -> pd.DataFrame:
     """Point-in-time left-join of ``features`` onto a Numerai ``universe`` DataFrame.
 
     Uses a backward ``merge_asof`` per ticker (``feature_date <= target_date``)
-    within ``max_staleness_days`` so market holidays fall back to the prior
-    trading day without lookahead leakage. Preserves ``universe``'s exact row
-    order, index, and ``date_col`` dtype.
+    within ``max_staleness_days`` (default 4 calendar days, covering both
+    mid-week and Monday/long-weekend exchange holidays) without lookahead
+    leakage. Preserves ``universe``'s exact row order, index, and ``date_col``
+    dtype.
     """
     assert max_staleness_days >= 0, "max_staleness_days must be non-negative"
     selected_cols = (
@@ -960,7 +1197,7 @@ def build_additive_yfinance_dataset(
     lag_days: Union[int, Sequence[int]] = 5,
     relative_sma: bool = True,
     num_bins: int = 5,
-    max_staleness_days: int = 1,
+    max_staleness_days: int = 4,
     batch_size: int = 100,
     threads: bool = True,
     pause_seconds: float = 0.0,
@@ -968,6 +1205,7 @@ def build_additive_yfinance_dataset(
     ticker_col: str = "numerai_ticker",
     date_col: str = "date",
     prefix: Optional[str] = "yfinance",
+    today: Optional[DateLike] = None,
     downloader: Optional[Callable[..., pd.DataFrame]] = None,
 ) -> Tuple[pd.DataFrame, List[str]]:
     """Update a local Yahoo Finance Parquet store, generate features, and join onto ``universe``.
@@ -990,6 +1228,7 @@ def build_additive_yfinance_dataset(
         threads=threads,
         pause_seconds=pause_seconds,
         recreate=recreate,
+        today=today,
         downloader=downloader,
     )
     features, feature_names = build_yfinance_features(
@@ -1000,10 +1239,14 @@ def build_additive_yfinance_dataset(
         lag_days=lag_days,
         relative_sma=relative_sma,
         num_bins=num_bins,
-        ticker_col=ticker_col,
-        date_col=date_col,
+        ticker_col="numerai_ticker",
+        date_col="date",
         prefix=prefix,
     )
+    if ticker_col != "numerai_ticker" or date_col != "date":
+        features = features.rename(
+            columns={"numerai_ticker": ticker_col, "date": date_col}
+        )
     enriched = align_features_to_dates(
         features,
         universe,
