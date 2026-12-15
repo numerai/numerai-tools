@@ -637,7 +637,6 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             assert (msft["adj_close"] == 100.0).all()
             # Store compacted down to a single Parquet chunk after backfill
             assert len(list(db_dir.glob(f"{CHUNK_PREFIX}*.parquet"))) == 1
-            assert backfill_symbols == ["AAPL.NEW"]
             pd.testing.assert_frame_equal(df2, load_parquet_dataset(db_dir))
 
             ret_df, ret_cols = add_var_change_features(df2, num_days=1)
@@ -698,6 +697,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             # Pre-2026-12-03 old-basis rows (100.0) were dropped; all remaining rows share 50.0 basis
             assert df2["date"].min() == pd.Timestamp("2026-12-03")
             assert (df2["adj_close"] == 50.0).all()
+            assert backfill_symbols == ["AAPL.NEW"]
             pd.testing.assert_frame_equal(df2, load_parquet_dataset(db_dir))
 
 
