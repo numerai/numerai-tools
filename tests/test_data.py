@@ -119,7 +119,6 @@ class TestNormalizeAndDownload(unittest.TestCase):
         assert out["date"].dtype == np.dtype("datetime64[ns]")
 
     def test_normalize_preserves_east_of_utc_exchange_local_date(self) -> None:
-        # Asia/Tokyo midnight (+09:00) must keep calendar date 2026-12-02, not shift to 2026-12-01
         dates = pd.DatetimeIndex(
             ["2026-12-02 00:00:00", "2026-12-03 00:00:00"], tz="Asia/Tokyo"
         )
@@ -208,8 +207,14 @@ class TestNormalizeAndDownload(unittest.TestCase):
         assert df["date"].max() == pd.Timestamp("2026-12-02")
         assert set(df["numerai_ticker"]) == {"AAPL US", "GOOG US", "MSFT US"}
 
-    def test_download_yfinance_ohlcv_falls_back_for_kosdaq_and_tpex(self) -> None:
-        ticker_map = build_yahoo_ticker_map(["247540 KR", "5347 TW"])
+    def test_download_yfinance_ohlcv_bidirectional_kr_tw_fallback(self) -> None:
+        # Both directions: primary -> secondary (.KS -> .KQ) AND secondary -> primary (.TWO -> .TW)
+        ticker_map = pd.DataFrame(
+            {
+                "numerai_ticker": ["247540 KR", "5347 TW"],
+                "yahoo_ticker": ["247540.KS", "5347.TWO"],
+            }
+        )
         requested: list[list[str]] = []
 
         def fake_download(tickers, start, end, **kwargs):
@@ -221,7 +226,7 @@ class TestNormalizeAndDownload(unittest.TestCase):
             )
             df = pd.DataFrame(np.nan, index=dates, columns=cols, dtype=float)
             for sym in tickers:
-                if sym in ("247540.KQ", "5347.TWO"):
+                if sym in ("247540.KQ", "5347.TW"):
                     df.loc[:, (sym, slice(None))] = 50.0
             return df
 
@@ -232,9 +237,9 @@ class TestNormalizeAndDownload(unittest.TestCase):
                 ticker_map, start="2026-12-01", end="2026-12-02"
             )
 
-        assert requested == [["247540.KS", "5347.TW"], ["247540.KQ", "5347.TWO"]]
+        assert requested == [["247540.KS", "5347.TWO"], ["247540.KQ", "5347.TW"]]
         yahoo_by_numerai = dict(zip(df["numerai_ticker"], df["yahoo_ticker"]))
-        assert yahoo_by_numerai == {"247540 KR": "247540.KQ", "5347 TW": "5347.TWO"}
+        assert yahoo_by_numerai == {"247540 KR": "247540.KQ", "5347 TW": "5347.TW"}
 
     def test_download_yfinance_ohlcv_missing_dependency_message(self) -> None:
         ticker_map = build_yahoo_ticker_map(["AAPL US"])
@@ -256,8 +261,11 @@ class TestIncrementalParquetStorage(unittest.TestCase):
     def test_get_missing_ticker_ranges_and_historical_store_refresh(self) -> None:
         existing = pd.DataFrame(
             {
-                "numerai_ticker": ["AAPL US", "MSFT US", "OLD US"],
-                "date": pd.to_datetime(["2026-12-10", "2026-12-14", "2024-01-01"]),
+                "numerai_ticker": ["AAPL US", "AAPL US", "MSFT US", "OLD US"],
+                "yahoo_ticker": ["AAPL", "AAPL", "MSFT", "OLD"],
+                "date": pd.to_datetime(
+                    ["2026-12-09", "2026-12-10", "2026-12-14", "2024-01-01"]
+                ),
             }
         )
         ticker_map = build_yahoo_ticker_map(
@@ -273,10 +281,10 @@ class TestIncrementalParquetStorage(unittest.TestCase):
         )
         by_ticker = dict(zip(missing["numerai_ticker"], missing["start"]))
         # NVDA is missing -> default_start
-        # AAPL is outdated -> starts at date_max (2026-12-10) for 1-day overlap
+        # AAPL is outdated -> starts at second-most-recent bar (2026-12-09)
         # MSFT is at finalized as_of_date (< today) -> omitted
         # OLD lags store_max (2026-12-14) by > 365 days -> omitted
-        assert by_ticker == {"NVDA US": "2020-01-01", "AAPL US": "2026-12-10"}
+        assert by_ticker == {"NVDA US": "2020-01-01", "AAPL US": "2026-12-09"}
 
         # Same-day (as_of_date == today) refreshes MSFT so an intraday partial bar is overwritten
         missing_today = get_missing_ticker_ranges(
@@ -289,7 +297,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
         )
         assert "MSFT US" in set(missing_today["numerai_ticker"])
 
-        # A historical store (built through 2018) still refreshes active tickers when moving to 2026 live!
+        # A historical store (built through 2018) still refreshes active tickers for 2026 live
         hist_existing = pd.DataFrame(
             {
                 "numerai_ticker": ["AAPL US", "DELISTED US"],
@@ -308,11 +316,57 @@ class TestIncrementalParquetStorage(unittest.TestCase):
         assert list(hist_missing["numerai_ticker"]) == ["AAPL US"]
         assert list(hist_missing["start"]) == ["2018-12-28"]
 
+    def test_explicit_ticker_map_overrides_stored_yahoo_symbol(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_dir = pathlib.Path(tmp) / "yf"
+            seen_yahoo: list[str] = []
+
+            def fake_downloader(tmap: pd.DataFrame, start: str, end: pd.Timestamp) -> pd.DataFrame:
+                seen_yahoo.extend(tmap["yahoo_ticker"].tolist())
+                dates = pd.bdate_range(start, end)
+                rows = []
+                for nt, yt in zip(tmap["numerai_ticker"], tmap["yahoo_ticker"]):
+                    for d in dates:
+                        rows.append(
+                            {
+                                "date": d,
+                                "numerai_ticker": nt,
+                                "yahoo_ticker": yt,
+                                "open": np.float32(100.0),
+                                "high": np.float32(100.0),
+                                "low": np.float32(100.0),
+                                "close": np.float32(100.0),
+                                "adj_close": np.float32(100.0),
+                                "volume": 1000.0,
+                            }
+                        )
+                return pd.DataFrame(rows)
+
+            old_map = pd.DataFrame({"numerai_ticker": ["FB US"], "yahoo_ticker": ["FB"]})
+            update_yfinance_dataset(
+                db_dir,
+                ticker_map=old_map,
+                default_start="2026-12-01",
+                as_of_date="2026-12-04",
+                today="2026-12-15",
+                downloader=fake_downloader,
+            )
+            new_map = pd.DataFrame({"numerai_ticker": ["FB US"], "yahoo_ticker": ["META"]})
+            df = update_yfinance_dataset(
+                db_dir,
+                ticker_map=new_map,
+                default_start="2026-12-01",
+                as_of_date="2026-12-08",
+                today="2026-12-15",
+                downloader=fake_downloader,
+            )
+            assert seen_yahoo == ["FB", "META"]
+            assert df[df["date"] == pd.Timestamp("2026-12-08")]["yahoo_ticker"].iloc[0] == "META"
+
     def test_update_yfinance_dataset_is_additive_and_ignores_foreign_parquet(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_dir = pathlib.Path(tmp) / "shared_dir"
             db_dir.mkdir()
-            # Unrelated Parquet file in same folder must neither be read nor deleted
             foreign = db_dir / "live.parquet"
             pd.DataFrame({"numerai_ticker": ["AAPL US"], "date": ["2026-12-14"]}).to_parquet(
                 foreign, index=False
@@ -327,7 +381,6 @@ class TestIncrementalParquetStorage(unittest.TestCase):
                 dates = pd.bdate_range(start, end)
                 if len(dates) == 0:
                     return empty_ohlcv_dataframe()
-                # Deterministic prices keyed only by date+ticker so overlap bars match
                 rows = []
                 for ticker in tickers:
                     yahoo = numerai_ticker_to_yahoo(ticker) or ticker
@@ -374,7 +427,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             assert len(df_noop) == len(df1)
 
             # Third run advances as_of_date and adds NVDA:
-            # AAPL & MSFT start at 2026-12-04 (1-day overlap); NVDA starts at 2026-12-01
+            # AAPL & MSFT start at second-most-recent bar (2026-12-03); NVDA starts at 2026-12-01
             df2 = update_yfinance_dataset(
                 db_dir,
                 ["AAPL US", "MSFT US", "NVDA US"],
@@ -387,7 +440,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             assert set(df2["numerai_ticker"]) == {"AAPL US", "MSFT US", "NVDA US"}
             assert df2["date"].max() == pd.Timestamp("2026-12-08")
             assert download_calls[1] == (["NVDA US"], "2026-12-01", "2026-12-08")
-            assert download_calls[2] == (["AAPL US", "MSFT US"], "2026-12-04", "2026-12-08")
+            assert download_calls[2] == (["AAPL US", "MSFT US"], "2026-12-03", "2026-12-08")
 
             reloaded = load_parquet_dataset(db_dir)
             pd.testing.assert_frame_equal(df2, reloaded)
@@ -406,12 +459,82 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             assert foreign.exists()
             assert set(df3["numerai_ticker"]) == {"AAPL US"}
 
-    def test_update_backfills_ticker_on_split_adjustment_drift(self) -> None:
+    def test_intraday_partial_bar_overwrites_without_triggering_full_backfill(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_dir = pathlib.Path(tmp) / "yf"
+            dec15_price = 105.0
+            calls: list[tuple[str, str]] = []
+
+            def intraday_downloader(tmap: pd.DataFrame, start: str, end: pd.Timestamp) -> pd.DataFrame:
+                calls.append((start, end.strftime("%Y-%m-%d")))
+                dates = pd.bdate_range(start, end)
+                rows = []
+                for ticker in tmap["numerai_ticker"]:
+                    yahoo = numerai_ticker_to_yahoo(ticker) or ticker
+                    for d in dates:
+                        price = dec15_price if d == pd.Timestamp("2026-12-15") else 100.0
+                        rows.append(
+                            {
+                                "date": d,
+                                "numerai_ticker": ticker,
+                                "yahoo_ticker": yahoo,
+                                "open": np.float32(price),
+                                "high": np.float32(price),
+                                "low": np.float32(price),
+                                "close": np.float32(price),
+                                "adj_close": np.float32(price),
+                                "volume": 1000.0,
+                            }
+                        )
+                return pd.DataFrame(rows)
+
+            # Run 1: intraday on Dec 15 (partial close 105.0)
+            update_yfinance_dataset(
+                db_dir,
+                ["AAPL US"],
+                default_start="2026-12-01",
+                as_of_date="2026-12-15",
+                today="2026-12-15",
+                downloader=intraday_downloader,
+            )
+            # Run 2: later on Dec 15 after close (final close 112.0) -> overwrites without backfilling to Dec 1
+            dec15_price = 112.0
+            df_same_day = update_yfinance_dataset(
+                db_dir,
+                ["AAPL US"],
+                default_start="2026-12-01",
+                as_of_date="2026-12-15",
+                today="2026-12-15",
+                downloader=intraday_downloader,
+            )
+            assert df_same_day[df_same_day["date"] == pd.Timestamp("2026-12-15")]["adj_close"].iloc[0] == 112.0
+            # Run 3: next day (Dec 16) when Dec 15 settles to 113.0 -> still no full backfill to Dec 1!
+            dec15_price = 113.0
+            df_next_day = update_yfinance_dataset(
+                db_dir,
+                ["AAPL US"],
+                default_start="2026-12-01",
+                as_of_date="2026-12-16",
+                today="2026-12-16",
+                downloader=intraday_downloader,
+            )
+            assert df_next_day[df_next_day["date"] == pd.Timestamp("2026-12-15")]["adj_close"].iloc[0] == 113.0
+            # Only the initial run fetched from 2026-12-01; runs 2 and 3 started from Dec 14
+            assert calls == [
+                ("2026-12-01", "2026-12-15"),
+                ("2026-12-14", "2026-12-15"),
+                ("2026-12-14", "2026-12-16"),
+            ]
+
+    def test_update_backfills_and_compacts_on_split_and_withholds_failed_backfill(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_dir = pathlib.Path(tmp) / "yf"
             split_happened = False
+            fail_backfill = False
 
             def split_downloader(tmap: pd.DataFrame, start: str, end: pd.Timestamp) -> pd.DataFrame:
+                if fail_backfill and start == "2026-12-01":
+                    return empty_ohlcv_dataframe()
                 dates = pd.bdate_range(start, end)
                 rows = []
                 for ticker in tmap["numerai_ticker"]:
@@ -434,7 +557,6 @@ class TestIncrementalParquetStorage(unittest.TestCase):
                         )
                 return pd.DataFrame(rows)
 
-            # Initial store: AAPL & MSFT both at 100.0 from Dec 1..Dec 4
             df1 = update_yfinance_dataset(
                 db_dir,
                 ["AAPL US", "MSFT US"],
@@ -445,8 +567,26 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             )
             assert (df1[df1["numerai_ticker"] == "AAPL US"]["adj_close"] == 100.0).all()
 
-            # Now AAPL has a 2:1 split -> Yahoo back-adjusts all AAPL history to 50.0
+            # Split happens, but backfill transiently fails -> AAPL incremental rows are withheld!
             split_happened = True
+            fail_backfill = True
+            df_partial = update_yfinance_dataset(
+                db_dir,
+                ["AAPL US", "MSFT US"],
+                default_start="2026-12-01",
+                as_of_date="2026-12-08",
+                today="2026-12-15",
+                downloader=split_downloader,
+            )
+            aapl_partial = df_partial[df_partial["numerai_ticker"] == "AAPL US"]
+            msft_partial = df_partial[df_partial["numerai_ticker"] == "MSFT US"]
+            # AAPL stays cleanly at pre-split Dec 4 (no mixed bases); MSFT advances to Dec 8
+            assert aapl_partial["date"].max() == pd.Timestamp("2026-12-04")
+            assert (aapl_partial["adj_close"] == 100.0).all()
+            assert msft_partial["date"].max() == pd.Timestamp("2026-12-08")
+
+            # Next run: backfill succeeds -> AAPL history is backfilled to 50.0 AND chunks are compacted to 1
+            fail_backfill = False
             df2 = update_yfinance_dataset(
                 db_dir,
                 ["AAPL US", "MSFT US"],
@@ -457,16 +597,16 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             )
             aapl = df2[df2["numerai_ticker"] == "AAPL US"]
             msft = df2[df2["numerai_ticker"] == "MSFT US"]
-            # Entire AAPL history (including Dec 1..Dec 4) is now consistently on the 50.0 basis!
             assert (aapl["adj_close"] == 50.0).all()
+            assert aapl["date"].max() == pd.Timestamp("2026-12-08")
             assert (msft["adj_close"] == 100.0).all()
+            # Store compacted down to a single Parquet chunk after backfill
+            assert len(list(db_dir.glob(f"{CHUNK_PREFIX}*.parquet"))) == 1
+            pd.testing.assert_frame_equal(df2, load_parquet_dataset(db_dir))
 
-            # No fake -50% return at the chunk boundary
             ret_df, ret_cols = add_var_change_features(df2, num_days=1)
             aapl_ret = ret_df[ret_df["numerai_ticker"] == "AAPL US"][ret_cols[0]].dropna()
             assert np.allclose(aapl_ret, 0.0)
-
-            # Direct check on helper
             assert detect_adjustment_drift_tickers(df1, df2) == ["AAPL US"]
 
 
@@ -626,7 +766,6 @@ class TestFeatures(unittest.TestCase):
 
 class TestAlignmentAndEndToEnd(unittest.TestCase):
     def test_align_features_to_dates_monday_holiday_and_no_lookahead(self) -> None:
-        # 2026-12-14 is a Monday; 2026-12-11 is the prior Friday (3 days earlier)
         features = pd.DataFrame(
             {
                 "numerai_ticker": ["AAPL US", "AAPL US", "MSFT US", "STALE US"],
@@ -636,11 +775,6 @@ class TestAlignmentAndEndToEnd(unittest.TestCase):
                 "feature_x": [1.0, 99.0, 2.0, 3.0],
             }
         )
-        # Default max_staleness_days=4:
-        # - AAPL on Mon 2026-12-14 falls back 3 days to Fri 2026-12-11 (NOT future 2026-12-15!)
-        # - MSFT on Mon 2026-12-14 matches exact date
-        # - STALE on Mon 2026-12-14 is 5 days old (> 4) -> NaN
-        # - UNKNOWN has no features -> NaN
         universe = pd.DataFrame(
             {
                 "numerai_ticker": ["MSFT US", "AAPL US", "STALE US", "UNKNOWN US"],
@@ -675,7 +809,6 @@ class TestAlignmentAndEndToEnd(unittest.TestCase):
                 & (full_ohlcv["date"] <= end)
             ].copy()
 
-        # Verify custom ticker_col / date_col work cleanly end-to-end
         universe = pd.DataFrame(
             {
                 "ticker": tickers,

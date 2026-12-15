@@ -87,7 +87,7 @@ YAHOO_EXCHANGE_SUFFIXES: Dict[str, str] = {
     "ZA": ".JO",
 }
 
-# Secondary Yahoo Finance exchange suffixes tried when the primary suffix
+# Secondary Yahoo Finance exchange suffixes tried when the initial symbol
 # returns no bars (e.g. KOSDAQ in Korea and TPEx in Taiwan).
 YAHOO_FALLBACK_SUFFIXES: Dict[str, Tuple[str, ...]] = {
     "KR": (".KQ",),
@@ -318,33 +318,34 @@ def normalize_yfinance_download(
     )
 
 
-def _build_fallback_ticker_map(
-    missing_numerai_tickers: Sequence[str],
+def _candidate_fallback_symbols(
+    numerai_ticker: str,
+    tried_symbols: set[str],
     fallback_suffixes: Mapping[str, Sequence[str]],
-    attempt_index: int,
-) -> pd.DataFrame:
-    rows = []
-    for ticker in sorted(missing_numerai_tickers):
-        parts = ticker.strip().split()
-        if len(parts) != 2:
-            continue
-        symbol, country = parts[0], parts[1].upper()
-        suffixes = fallback_suffixes.get(country)
-        if suffixes is None or attempt_index >= len(suffixes):
-            continue
-        rows.append((ticker, f"{symbol}{suffixes[attempt_index]}"))
-    if not rows:
-        return pd.DataFrame(
-            {
-                "numerai_ticker": pd.Series([], dtype="object"),
-                "yahoo_ticker": pd.Series([], dtype="object"),
-            }
-        )
-    return (
-        pd.DataFrame(rows, columns=["numerai_ticker", "yahoo_ticker"])
-        .drop_duplicates(subset=["yahoo_ticker"], keep="first")
-        .reset_index(drop=True)
-    )
+) -> List[str]:
+    parts = numerai_ticker.strip().split()
+    if len(parts) != 2:
+        return []
+    symbol, country = parts[0], parts[1].upper()
+    secondary = fallback_suffixes.get(country)
+    if not secondary:
+        return []
+
+    # Include the primary suffix as well so stored secondary symbols (e.g. .TWO / .KQ)
+    # automatically fall back to the primary board (.TW / .KS) after an exchange move.
+    candidate_suffixes: List[str] = []
+    primary = YAHOO_EXCHANGE_SUFFIXES.get(country)
+    if primary is not None:
+        candidate_suffixes.append(primary)
+    for suffix in secondary:
+        if suffix not in candidate_suffixes:
+            candidate_suffixes.append(suffix)
+
+    return [
+        f"{symbol}{suffix}"
+        for suffix in candidate_suffixes
+        if f"{symbol}{suffix}" not in tried_symbols
+    ]
 
 
 def _download_batches(
@@ -412,9 +413,9 @@ def download_yfinance_ohlcv(
         batch_size: Number of Yahoo symbols requested per ``yfinance.download`` call.
         threads: Passed to ``yfinance.download``.
         pause_seconds: Optional sleep duration between batches.
-        fallback_suffixes: Secondary country suffixes to retry for tickers that
-            return no bars on their primary symbol (e.g. ``KR`` -> ``.KQ``,
-            ``TW`` -> ``.TWO``). Pass ``None`` or ``{}`` to disable retries.
+        fallback_suffixes: Alternate country suffixes to try when the requested
+            symbol returns no bars (e.g. ``KR`` ``.KS`` <-> ``.KQ``, ``TW``
+            ``.TW`` <-> ``.TWO``). Pass ``None`` or ``{}`` to disable retries.
     """
     if ticker_map.empty:
         return empty_ohlcv_dataframe()
@@ -454,16 +455,30 @@ def download_yfinance_ohlcv(
         frames.append(primary)
 
     downloaded_tickers = set(primary["numerai_ticker"].unique()) if not primary.empty else set()
+    tried_by_ticker: Dict[str, set[str]] = {
+        str(nt): {str(yt)}
+        for nt, yt in zip(clean_map["numerai_ticker"], clean_map["yahoo_ticker"])
+    }
     remaining = sorted(set(clean_map["numerai_ticker"].astype(str)) - downloaded_tickers)
 
     if remaining and fallback_suffixes:
-        max_attempts = max((len(v) for v in fallback_suffixes.values()), default=0)
-        for attempt in range(max_attempts):
-            if not remaining:
+        while remaining:
+            fb_rows: List[Tuple[str, str]] = []
+            for ticker in remaining:
+                candidates = _candidate_fallback_symbols(
+                    ticker, tried_by_ticker[ticker], fallback_suffixes
+                )
+                if candidates:
+                    next_sym = candidates[0]
+                    tried_by_ticker[ticker].add(next_sym)
+                    fb_rows.append((ticker, next_sym))
+            if not fb_rows:
                 break
-            fb_map = _build_fallback_ticker_map(remaining, fallback_suffixes, attempt)
-            if fb_map.empty:
-                continue
+            fb_map = (
+                pd.DataFrame(fb_rows, columns=["numerai_ticker", "yahoo_ticker"])
+                .drop_duplicates(subset=["yahoo_ticker"], keep="first")
+                .reset_index(drop=True)
+            )
             fb_df = _download_batches(
                 yf,
                 fb_map,
@@ -476,9 +491,9 @@ def download_yfinance_ohlcv(
             if not fb_df.empty:
                 frames.append(fb_df)
                 downloaded_tickers.update(fb_df["numerai_ticker"].unique())
-                remaining = sorted(
-                    set(clean_map["numerai_ticker"].astype(str)) - downloaded_tickers
-                )
+            remaining = sorted(
+                set(clean_map["numerai_ticker"].astype(str)) - downloaded_tickers
+            )
 
     if remaining:
         logger.warning(
@@ -538,18 +553,18 @@ def get_missing_ticker_ranges(
     as_of_date: Optional[DateLike] = None,
     max_stale_days: Optional[int] = 365,
     *,
+    preserve_stored_yahoo: bool = True,
     today: Optional[DateLike] = None,
 ) -> pd.DataFrame:
     """Determine which tickers are missing or outdated in the local OHLCV store.
 
     Adapted from ``opensignals.data.provider.Provider.get_ticker_missing``.
 
-    Outdated tickers start at their stored ``date_max`` (one-day overlap) rather
-    than ``date_max + 1`` so partial intraday bars from a prior run are
-    overwritten and corporate-action ``adj_close`` shifts can be detected on the
-    overlap bar. When ``as_of_date >= today``, tickers already at ``date_max ==
-    as_of_date`` are also refreshed so an intraday bar gets replaced once the
-    session closes.
+    Outdated tickers start from their second-most-recent stored trading date
+    (falling back to ``date_max`` when only one bar is stored). Overlapping one
+    finalized bar prior to ``date_max`` lets ``update_yfinance_dataset`` both
+    overwrite any potentially partial ``date_max`` bar and detect split or
+    dividend back-adjustments on a bar that was already final when stored.
 
     Arguments:
         existing_data: Existing OHLCV DataFrame containing ``numerai_ticker`` and ``date``.
@@ -560,6 +575,10 @@ def get_missing_ticker_ranges(
             this many days before the store's own newest bar (avoids repeatedly
             polling delisted tickers without freezing historical stores updated
             for live runs). Pass ``None`` to refresh all outdated tickers.
+        preserve_stored_yahoo: When ``True`` (default for auto-mapped tickers),
+            keep each ticker's previously resolved ``yahoo_ticker`` (e.g. ``.KQ``
+            or ``.TWO``). Pass ``False`` when the caller supplies an explicit
+            ``ticker_map`` override.
         today: Optional override for today's date (used to detect in-progress
             same-day bars).
 
@@ -586,16 +605,24 @@ def get_missing_ticker_ranges(
     if existing_data.empty:
         return target.assign(start=default_start_str).reset_index(drop=True)
 
+    dated = existing_data.assign(_date=_to_naive_date_ns(existing_data["date"]))
     available = (
-        existing_data.assign(_date=_to_naive_date_ns(existing_data["date"]))
-        .groupby("numerai_ticker", as_index=False)
+        dated.groupby("numerai_ticker", as_index=False)
         .agg(date_max=("_date", "max"))
     )
-    # Preserve any previously resolved yahoo_ticker (e.g. .KQ / .TWO fallback)
-    if "yahoo_ticker" in existing_data.columns:
+    # Second-most-recent stored date per ticker (finalized bar for drift detection).
+    dated_with_max = dated.merge(available, on="numerai_ticker", how="left")
+    prior_bars = (
+        dated_with_max[dated_with_max["_date"] < dated_with_max["date_max"]]
+        .groupby("numerai_ticker", as_index=False)
+        .agg(date_prev=("_date", "max"))
+    )
+    available = available.merge(prior_bars, on="numerai_ticker", how="left")
+    available["overlap_start"] = available["date_prev"].fillna(available["date_max"])
+
+    if preserve_stored_yahoo and "yahoo_ticker" in existing_data.columns:
         latest_yahoo = (
-            existing_data.assign(_date=_to_naive_date_ns(existing_data["date"]))
-            .sort_values(["numerai_ticker", "_date"])
+            dated.sort_values(["numerai_ticker", "_date"])
             .drop_duplicates(subset=["numerai_ticker"], keep="last")[
                 ["numerai_ticker", "yahoo_ticker"]
             ]
@@ -625,10 +652,9 @@ def get_missing_ticker_ranges(
         outdated_mask = outdated_mask & (merged["date_max"] > cutoff)
 
     outdated = merged.loc[
-        outdated_mask, ["numerai_ticker", "yahoo_ticker", "date_max"]
+        outdated_mask, ["numerai_ticker", "yahoo_ticker", "overlap_start"]
     ].copy()
-    # Start at date_max (1-day overlap) to overwrite partial bars and detect adj_close shifts.
-    outdated["start"] = outdated["date_max"].dt.strftime("%Y-%m-%d")
+    outdated["start"] = outdated["overlap_start"].dt.strftime("%Y-%m-%d")
     outdated = outdated[["numerai_ticker", "yahoo_ticker", "start"]]
 
     result = pd.concat([missing, outdated], ignore_index=True)
@@ -640,12 +666,24 @@ def detect_adjustment_drift_tickers(
     new_data: pd.DataFrame,
     *,
     rel_tol: float = 1e-4,
+    before_date: Optional[DateLike] = None,
+    exclude_latest_existing_bar: bool = False,
 ) -> List[str]:
     """Identify tickers whose overlapping ``adj_close`` shifted (split or dividend).
 
     Comparing overlapping ``(numerai_ticker, date)`` rows between stored data
     and an incremental download detects back-adjustment changes so those
     tickers can be backfilled on a single consistent adjustment basis.
+
+    Arguments:
+        existing_data: Previously stored OHLCV DataFrame.
+        new_data: Newly downloaded OHLCV DataFrame.
+        rel_tol: Relative difference threshold on ``adj_close``.
+        before_date: Optional exclusive upper date bound (e.g. ``today``) to
+            ignore in-progress same-day bars.
+        exclude_latest_existing_bar: If ``True``, ignore each ticker's latest
+            stored bar when an earlier stored bar also overlaps, avoiding false
+            positives when the latest stored bar was captured intraday.
     """
     if existing_data.empty or new_data.empty:
         return []
@@ -658,8 +696,18 @@ def detect_adjustment_drift_tickers(
     overlap = old_ov.merge(
         new_ov, on=["numerai_ticker", "date"], suffixes=("_old", "_new")
     )
+    if before_date is not None:
+        overlap = overlap[overlap["date"] < _to_timestamp(before_date)]
+    if exclude_latest_existing_bar and not overlap.empty:
+        existing_max = (
+            old_ov.groupby("numerai_ticker", as_index=False)
+            .agg(_existing_max=("date", "max"))
+        )
+        overlap = overlap.merge(existing_max, on="numerai_ticker", how="left")
+        overlap = overlap[overlap["date"] < overlap["_existing_max"]]
     if overlap.empty:
         return []
+
     old_vals = overlap["adj_close_old"].astype("float64")
     new_vals = overlap["adj_close_new"].astype("float64")
     denom = old_vals.abs().clip(lower=1e-12)
@@ -686,19 +734,23 @@ def update_yfinance_dataset(
 ) -> pd.DataFrame:
     """Incrementally update a local Parquet OHLCV dataset from Yahoo Finance.
 
-    Only missing tickers and dates from each outdated ticker's stored maximum
-    date onward are downloaded, and new rows are appended as a
-    ``yfinance_<timestamp>.parquet`` file in ``db_dir``. If an overlapping bar's
-    ``adj_close`` changed beyond ``adj_close_rel_tol`` (indicating a stock split
-    or dividend back-adjustment), that ticker's full history from its stored
-    minimum date is automatically re-downloaded so all bars share one
-    adjustment basis.
+    Only missing tickers and dates from each outdated ticker's overlap start
+    onward are downloaded, and new rows are appended as a
+    ``yfinance_<timestamp>.parquet`` file in ``db_dir``. If a finalized
+    overlapping bar's ``adj_close`` changed beyond ``adj_close_rel_tol``
+    (indicating a stock split or dividend back-adjustment), that ticker's full
+    history from its stored minimum date is re-downloaded and the Parquet store
+    is compacted into a single deduplicated chunk. If a drifted ticker's
+    backfill returns no rows, its incremental rows are withheld so the store
+    never mixes adjustment bases and the next run retries automatically.
 
     Arguments:
         db_dir: Directory where ``yfinance_*.parquet`` chunks are stored.
         numerai_tickers: Iterable of ``numerai_ticker`` strings (ignored if
             ``ticker_map`` is supplied).
         ticker_map: Explicit DataFrame with ``numerai_ticker`` and ``yahoo_ticker``.
+            When provided, its ``yahoo_ticker`` values take precedence over any
+            previously stored symbols.
         default_start: Initial start date for tickers not yet in ``db_dir``.
         as_of_date: Inclusive target date to update through (defaults to today).
         max_stale_days: Maximum staleness window relative to the store's latest bar.
@@ -707,8 +759,8 @@ def update_yfinance_dataset(
         pause_seconds: Sleep between batches.
         recreate: If ``True``, delete existing ``yfinance_*.parquet`` chunks in
             ``db_dir`` before downloading (unrelated files are preserved).
-        adj_close_rel_tol: Relative tolerance on overlap ``adj_close`` before
-            triggering a full-history backfill for that ticker.
+        adj_close_rel_tol: Relative tolerance on finalized overlap ``adj_close``
+            before triggering a full-history backfill for that ticker.
         today: Optional override for today's date (used to detect same-day bars).
         downloader: Optional callable replacing ``download_yfinance_ohlcv`` (useful
             for testing or custom throttling).
@@ -717,6 +769,7 @@ def update_yfinance_dataset(
         Full deduplicated, sorted OHLCV DataFrame combining existing and newly
         downloaded rows.
     """
+    explicit_map = ticker_map is not None
     if ticker_map is None:
         if numerai_tickers is None:
             raise ValueError("Provide either `numerai_tickers` or `ticker_map`.")
@@ -726,11 +779,16 @@ def update_yfinance_dataset(
 
     db_path = pathlib.Path(db_dir)
     if recreate and db_path.exists():
-        logger.warning("Removing %s*.parquet chunks in %s to recreate dataset", CHUNK_PREFIX, db_path)
+        logger.warning(
+            "Removing %s*.parquet chunks in %s to recreate dataset",
+            CHUNK_PREFIX,
+            db_path,
+        )
         for chunk_file in db_path.glob(f"{CHUNK_PREFIX}*.parquet"):
             chunk_file.unlink()
     db_path.mkdir(parents=True, exist_ok=True)
 
+    prior_chunks = sorted(db_path.glob(f"{CHUNK_PREFIX}*.parquet"))
     existing = load_parquet_dataset(db_path)
     today_ts = _to_timestamp(dt.date.today() if today is None else today)
     as_of_ts = today_ts if as_of_date is None else _to_timestamp(as_of_date)
@@ -740,6 +798,7 @@ def update_yfinance_dataset(
         default_start=default_start,
         as_of_date=as_of_ts,
         max_stale_days=max_stale_days,
+        preserve_stored_yahoo=not explicit_map,
         today=today_ts,
     )
     if missing.empty:
@@ -778,10 +837,16 @@ def update_yfinance_dataset(
         .reset_index(drop=True)
     )
 
-    # Detect corporate-action back-adjustment drift and backfill affected tickers.
+    # Detect corporate-action back-adjustment drift only on finalized prior bars
+    # (strictly before both today and each ticker's previous date_max).
     drifted = detect_adjustment_drift_tickers(
-        existing, new_data, rel_tol=adj_close_rel_tol
+        existing,
+        new_data,
+        rel_tol=adj_close_rel_tol,
+        before_date=today_ts,
+        exclude_latest_existing_bar=True,
     )
+    backfilled_any = False
     if drifted:
         logger.info(
             "Detected adj_close basis change for %d tickers; backfilling full history",
@@ -804,33 +869,71 @@ def update_yfinance_dataset(
             chunk = _run_download(group_map, str(start_str))
             if not chunk.empty:
                 backfill_chunks.append(chunk)
+
+        backfilled_tickers: set[str] = set()
         if backfill_chunks:
+            backfill_df = pd.concat(backfill_chunks, ignore_index=True)
+            backfilled_tickers = set(backfill_df["numerai_ticker"].astype(str).unique())
             new_data = (
-                pd.concat([new_data, *backfill_chunks], ignore_index=True)
+                pd.concat([new_data, backfill_df], ignore_index=True)
                 .drop_duplicates(subset=["numerai_ticker", "date"], keep="last")
                 .sort_values(["numerai_ticker", "date"])
                 .reset_index(drop=True)
             )
+            backfilled_any = len(backfilled_tickers) > 0
+
+        failed_backfill = sorted(set(drifted) - backfilled_tickers)
+        if failed_backfill:
+            logger.warning(
+                "Full-history backfill returned no rows for %d drifted tickers; "
+                "withholding incremental rows to avoid mixed adjustment bases (sample: %s)",
+                len(failed_backfill),
+                failed_backfill[:5],
+            )
+            new_data = new_data[
+                ~new_data["numerai_ticker"].isin(failed_backfill)
+            ].reset_index(drop=True)
+
+    if new_data.empty:
+        return existing
+
+    if existing.empty:
+        combined = new_data
+    else:
+        combined = (
+            pd.concat([existing, new_data], ignore_index=True)
+            .drop_duplicates(subset=["numerai_ticker", "date"], keep="last")
+            .sort_values(["numerai_ticker", "date"])
+            .reset_index(drop=True)
+        )
 
     timestamp = dt.datetime.now(dt.timezone.utc).strftime("%Y%m%dT%H%M%S_%fZ")
     chunk_path = db_path / f"{CHUNK_PREFIX}{timestamp}.parquet"
-    new_data.to_parquet(chunk_path, index=False)
-    logger.info(
-        "Stored %d rows (%d tickers) to %s",
-        len(new_data),
-        new_data["numerai_ticker"].nunique(),
-        chunk_path,
-    )
 
-    if existing.empty:
-        return new_data
+    if backfilled_any and prior_chunks:
+        # Compact into one deduplicated chunk so backfilled histories do not
+        # accumulate duplicate rows across older Parquet files.
+        combined.to_parquet(chunk_path, index=False)
+        for old_chunk in prior_chunks:
+            if old_chunk != chunk_path and old_chunk.exists():
+                old_chunk.unlink()
+        logger.info(
+            "Compacted %d rows (%d tickers) into %s (removed %d superseded chunks)",
+            len(combined),
+            combined["numerai_ticker"].nunique(),
+            chunk_path,
+            len(prior_chunks),
+        )
+    else:
+        new_data.to_parquet(chunk_path, index=False)
+        logger.info(
+            "Stored %d rows (%d tickers) to %s",
+            len(new_data),
+            new_data["numerai_ticker"].nunique(),
+            chunk_path,
+        )
 
-    return (
-        pd.concat([existing, new_data], ignore_index=True)
-        .drop_duplicates(subset=["numerai_ticker", "date"], keep="last")
-        .sort_values(["numerai_ticker", "date"])
-        .reset_index(drop=True)
-    )
+    return combined
 
 
 def relative_strength_index(prices: pd.Series, interval: int = 14) -> pd.Series:
