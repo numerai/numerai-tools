@@ -894,9 +894,14 @@ def update_yfinance_dataset(
             .groupby("numerai_ticker", as_index=False)
             .agg(date_min=("date", "min"))
         )
-        drifted_map = missing[missing["numerai_ticker"].isin(drifted)][
-            ["numerai_ticker", "yahoo_ticker"]
-        ].merge(min_dates, on="numerai_ticker", how="left")
+        drifted_map = (
+            new_data[new_data["numerai_ticker"].isin(drifted)]
+            .sort_values(["numerai_ticker", "date"])
+            .drop_duplicates(subset=["numerai_ticker"], keep="last")[
+                ["numerai_ticker", "yahoo_ticker"]
+            ]
+            .merge(min_dates, on="numerai_ticker", how="left")
+        )
         drifted_map["start"] = drifted_map["date_min"].dt.strftime("%Y-%m-%d").fillna(
             _to_timestamp(default_start).strftime("%Y-%m-%d")
         )

@@ -637,6 +637,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             assert (msft["adj_close"] == 100.0).all()
             # Store compacted down to a single Parquet chunk after backfill
             assert len(list(db_dir.glob(f"{CHUNK_PREFIX}*.parquet"))) == 1
+            assert backfill_symbols == ["AAPL.NEW"]
             pd.testing.assert_frame_equal(df2, load_parquet_dataset(db_dir))
 
             ret_df, ret_cols = add_var_change_features(df2, num_days=1)
@@ -650,9 +651,13 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             db_dir = pathlib.Path(tmp) / "yf"
             split_happened = False
 
+            backfill_symbols: list[str] = []
+
             def short_backfill_downloader(
                 tmap: pd.DataFrame, start: str, end: pd.Timestamp
             ) -> pd.DataFrame:
+                if split_happened and start == "2026-12-01":
+                    backfill_symbols.extend(tmap["yahoo_ticker"].tolist())
                 # After split/transfer, Yahoo only returns data starting 2026-12-03 (not 2026-12-01)
                 eff_start = "2026-12-03" if split_happened else start
                 dates = pd.bdate_range(eff_start, end)
@@ -661,7 +666,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
                     {
                         "date": d,
                         "numerai_ticker": "AAPL US",
-                        "yahoo_ticker": "AAPL",
+                        "yahoo_ticker": "AAPL.NEW" if split_happened else "AAPL",
                         "open": np.float32(100.0 * factor),
                         "high": np.float32(100.0 * factor),
                         "low": np.float32(100.0 * factor),
