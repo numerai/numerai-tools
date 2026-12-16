@@ -523,7 +523,7 @@ def update_yfinance_dataset(
     ticker_map: Optional[pd.DataFrame] = None,
     default_start: DateLike = "2002-12-01",
     as_of_date: Optional[DateLike] = None,
-    max_stale_days: Optional[int] = 365,
+    max_stale_days: Optional[int] = None,
     batch_size: int = 100,
     threads: bool = True,
     pause_seconds: float = 0.0,
@@ -784,7 +784,7 @@ def build_additive_yfinance_dataset(
     ticker_map: Optional[pd.DataFrame] = None,
     default_start: DateLike = "2002-12-01",
     as_of_date: Optional[DateLike] = None,
-    max_stale_days: Optional[int] = 365,
+    max_stale_days: Optional[int] = None,
     rsi_intervals: Sequence[int] = (14, 21),
     sma_intervals: Sequence[int] = (14, 21),
     return_horizons: Sequence[int] = (1, 5, 20),
@@ -825,8 +825,14 @@ def build_additive_yfinance_dataset(
         today=today,
         downloader=downloader,
     )
+    requested_tickers = (
+        set(ticker_map["numerai_ticker"].astype(str))
+        if ticker_map is not None
+        else set(universe[ticker_col].astype(str))
+    )
+    universe_ohlcv = ohlcv[ohlcv["numerai_ticker"].isin(requested_tickers)]
     features, feature_names = build_yfinance_features(
-        ohlcv,
+        universe_ohlcv,
         rsi_intervals=rsi_intervals,
         sma_intervals=sma_intervals,
         return_horizons=return_horizons,

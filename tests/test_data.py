@@ -471,7 +471,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             df1 = update_yfinance_dataset(
                 db_dir,
                 ["AAPL US", "MSFT US"],
-                default_start="2026-12-01",
+                default_start="2026-11-20",
                 as_of_date="2026-12-04",
                 today="2026-12-15",
                 downloader=fake_downloader,
@@ -485,7 +485,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             df_noop = update_yfinance_dataset(
                 db_dir,
                 ["AAPL US", "MSFT US"],
-                default_start="2026-12-01",
+                default_start="2026-11-20",
                 as_of_date="2026-12-04",
                 today="2026-12-15",
                 downloader=fake_downloader,
@@ -494,11 +494,11 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             assert len(df_noop) == len(df1)
 
             # Third run advances as_of_date and adds NVDA:
-            # AAPL & MSFT start at second-most-recent bar (2026-12-03); NVDA starts at 2026-12-01
+            # NVDA fetches full default_start (2026-11-20); AAPL & MSFT overlap last 5 bdays (2026-11-30)
             df2 = update_yfinance_dataset(
                 db_dir,
                 ["AAPL US", "MSFT US", "NVDA US"],
-                default_start="2026-12-01",
+                default_start="2026-11-20",
                 as_of_date="2026-12-08",
                 today="2026-12-15",
                 downloader=fake_downloader,
@@ -506,8 +506,8 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             assert len(list(db_dir.glob("yfinance_2*.parquet"))) == 2
             assert set(df2["numerai_ticker"]) == {"AAPL US", "MSFT US", "NVDA US"}
             assert df2["date"].max() == pd.Timestamp("2026-12-08")
-            assert download_calls[1] == (["NVDA US"], "2026-12-01", "2026-12-08")
-            assert download_calls[2] == (["AAPL US", "MSFT US"], "2026-12-03", "2026-12-08")
+            assert download_calls[1] == (["NVDA US"], "2026-11-20", "2026-12-08")
+            assert download_calls[2] == (["AAPL US", "MSFT US"], "2026-11-30", "2026-12-08")
 
             reloaded = load_yfinance_dataset(db_dir)
             pd.testing.assert_frame_equal(df2, reloaded)
@@ -587,11 +587,11 @@ class TestIncrementalParquetStorage(unittest.TestCase):
                 downloader=intraday_downloader,
             )
             assert df_next_day[df_next_day["date"] == pd.Timestamp("2026-12-15")]["adj_close"].iloc[0] == 113.0
-            # Only the initial run fetched from 2026-12-01; runs 2 and 3 started from Dec 14
+            # Only the initial run fetched from 2026-12-01; runs 2 and 3 overlapped the last 5 trading days (Dec 9)
             assert calls == [
                 ("2026-12-01", "2026-12-15"),
-                ("2026-12-14", "2026-12-15"),
-                ("2026-12-14", "2026-12-16"),
+                ("2026-12-09", "2026-12-15"),
+                ("2026-12-09", "2026-12-16"),
             ]
 
     def test_update_backfills_and_compacts_on_split_and_withholds_failed_backfill(self) -> None:
@@ -600,9 +600,14 @@ class TestIncrementalParquetStorage(unittest.TestCase):
             split_happened = False
             fail_backfill = False
 
+            is_backfill_call = False
+
             def split_downloader(tmap: pd.DataFrame, start: str, end: pd.Timestamp) -> pd.DataFrame:
-                if fail_backfill and start == "2026-12-01":
+                nonlocal is_backfill_call
+                if fail_backfill and is_backfill_call:
                     return empty_yfinance_dataframe()
+                if split_happened:
+                    is_backfill_call = True
                 dates = pd.bdate_range(start, end)
                 rows = []
                 for ticker in tmap["numerai_ticker"]:
@@ -655,6 +660,7 @@ class TestIncrementalParquetStorage(unittest.TestCase):
 
             # Next run: backfill succeeds -> AAPL history is backfilled to 50.0 AND chunks are compacted to 1
             fail_backfill = False
+            is_backfill_call = False
             df2 = update_yfinance_dataset(
                 db_dir,
                 ["AAPL US", "MSFT US"],
@@ -685,11 +691,16 @@ class TestIncrementalParquetStorage(unittest.TestCase):
 
             backfill_symbols: list[str] = []
 
+            post_split_calls = 0
+
             def short_backfill_downloader(
                 tmap: pd.DataFrame, start: str, end: pd.Timestamp
             ) -> pd.DataFrame:
-                if split_happened and start == "2026-12-01":
-                    backfill_symbols.extend(tmap["yahoo_ticker"].tolist())
+                nonlocal post_split_calls
+                if split_happened:
+                    post_split_calls += 1
+                    if post_split_calls == 2:
+                        backfill_symbols.extend(tmap["yahoo_ticker"].tolist())
                 # After split/transfer, Yahoo only returns data starting 2026-12-03 (not 2026-12-01)
                 eff_start = "2026-12-03" if split_happened else start
                 dates = pd.bdate_range(eff_start, end)
@@ -1024,6 +1035,67 @@ class TestAlignmentAndEndToEnd(unittest.TestCase):
             assert list(enriched["ticker"]) == tickers
             assert enriched[feature_names].notna().all().all()
             assert len(list(pathlib.Path(tmp).glob(f"{CHUNK_PREFIX}*.parquet"))) == 1
+
+
+    def test_build_additive_yfinance_dataset_ranks_only_requested_universe(self) -> None:
+        all_tickers = [f"T{i} US" for i in range(10)]
+        sub_tickers = all_tickers[:5]
+        dates = pd.bdate_range("2026-10-01", periods=35)
+        full_ohlcv = make_synthetic_ohlcv(all_tickers, dates, seed=9)
+
+        def fake_downloader(tmap: pd.DataFrame, start: str, end: pd.Timestamp) -> pd.DataFrame:
+            wanted = set(tmap["numerai_ticker"])
+            start_ts = pd.Timestamp(start)
+            return full_ohlcv[
+                full_ohlcv["numerai_ticker"].isin(wanted)
+                & (full_ohlcv["date"] >= start_ts)
+                & (full_ohlcv["date"] <= end)
+            ].copy()
+
+        sub_universe = pd.DataFrame(
+            {"numerai_ticker": sub_tickers, "date": [dates[-1].strftime("%Y-%m-%d")] * len(sub_tickers)}
+        )
+        full_universe = pd.DataFrame(
+            {"numerai_ticker": all_tickers, "date": [dates[-1].strftime("%Y-%m-%d")] * len(all_tickers)}
+        )
+
+        with tempfile.TemporaryDirectory() as tmp1, tempfile.TemporaryDirectory() as tmp2:
+            # Isolated store with only sub_tickers
+            isolated, feat_names = build_additive_yfinance_dataset(
+                sub_universe,
+                db_dir=tmp1,
+                default_start="2026-10-01",
+                rsi_intervals=(5,),
+                sma_intervals=(5,),
+                return_horizons=(1,),
+                lag_days=1,
+                today="2026-12-15",
+                downloader=fake_downloader,
+            )
+            # Shared store pre-populated with all 10 tickers, then queried for sub_tickers
+            build_additive_yfinance_dataset(
+                full_universe,
+                db_dir=tmp2,
+                default_start="2026-10-01",
+                rsi_intervals=(5,),
+                sma_intervals=(5,),
+                return_horizons=(1,),
+                lag_days=1,
+                today="2026-12-15",
+                downloader=fake_downloader,
+            )
+            from_shared, _ = build_additive_yfinance_dataset(
+                sub_universe,
+                db_dir=tmp2,
+                default_start="2026-10-01",
+                rsi_intervals=(5,),
+                sma_intervals=(5,),
+                return_horizons=(1,),
+                lag_days=1,
+                today="2026-12-15",
+                downloader=fake_downloader,
+            )
+            pd.testing.assert_frame_equal(isolated[feat_names], from_shared[feat_names])
 
 
 if __name__ == "__main__":

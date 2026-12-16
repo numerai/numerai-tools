@@ -187,8 +187,9 @@ def get_missing_ticker_ranges(
     ticker_map: pd.DataFrame,
     default_start: DateLike = "2002-12-01",
     as_of_date: Optional[DateLike] = None,
-    max_stale_days: Optional[int] = 365,
+    max_stale_days: Optional[int] = None,
     *,
+    overlap_bars: int = 5,
     symbol_col: str = "yahoo_ticker",
     preserve_stored_symbol: bool = True,
     today: Optional[DateLike] = None,
@@ -249,14 +250,15 @@ def get_missing_ticker_ranges(
         dated.groupby("numerai_ticker", as_index=False)
         .agg(date_max=("_date", "max"))
     )
-    dated_with_max = dated.merge(available, on="numerai_ticker", how="left")
-    prior_bars = (
-        dated_with_max[dated_with_max["_date"] < dated_with_max["date_max"]]
+    assert overlap_bars >= 1, "overlap_bars must be at least 1"
+    overlap_starts = (
+        dated.sort_values(["numerai_ticker", "_date"])
+        .groupby("numerai_ticker", sort=False)
+        .tail(overlap_bars)
         .groupby("numerai_ticker", as_index=False)
-        .agg(date_prev=("_date", "max"))
+        .agg(overlap_start=("_date", "min"))
     )
-    available = available.merge(prior_bars, on="numerai_ticker", how="left")
-    available["overlap_start"] = available["date_prev"].fillna(available["date_max"])
+    available = available.merge(overlap_starts, on="numerai_ticker", how="left")
 
     if preserve_stored_symbol and symbol_col in existing_data.columns:
         latest_sym = (
